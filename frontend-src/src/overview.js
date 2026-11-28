@@ -75,7 +75,7 @@ export class DbOverview extends LitElement {
 
   render() {
     const d = this.data;
-    if (!d) return html`<div class="hint">Waiting for the first scan to finish.</div>`;
+    if (!d) return html`<div class="hint">No scan results yet. Press Re-Scan, or wait if a scan is running.</div>`;
     const last = (this.history || []).at(-1);
     const cur = this.live || last;  // live reading when we have it; the latest snapshot otherwise
     const dialect = d.dialect || "sqlite";
