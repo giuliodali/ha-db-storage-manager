@@ -5,7 +5,7 @@ import "./progress.js";
 import "./history.js";
 import "./inspect.js";
 import "./settings.js";
-import { FACET_LABELS, fmtAge, fmtBytes, fmtPeriod, prefs } from "./util.js";
+import { FACET_LABELS, READ_ONLY, connectionLost, fmtAge, fmtBytes, fmtPeriod, prefs, sleep } from "./util.js";
 
 const DAY_CHOICES = [1, 3, 5, 7, "default"];
 
@@ -13,7 +13,7 @@ class DbStoragePanel extends LitElement {
   static properties = {
     all: { state: true }, window: { state: true }, chipsIn: { state: true }, inspect: { state: true }, job: { state: true }, modal: { state: true }, actionsList: { state: true }, live: { state: true }, menuOpen: { state: true }, reclaim: { state: true }, now: { state: true }, hass: { attribute: false }, narrow: { type: Boolean }, tab: { state: true }, data: { state: true }, history: { state: true },
     days: { state: true }, filters: { state: true }, search: { state: true }, sort: { state: true }, selected: { state: true },
-    shown: { state: true }, usage: { state: true }, resync: { state: true }, expand: { state: true }, hideAuto: { state: true }, cfg: { state: true }, ret: { state: true }, notice: { state: true }, retBusy: { state: true }, progress: { state: true }, error: { state: true },
+    shown: { state: true }, usage: { state: true }, resync: { state: true }, expand: { state: true }, hideAuto: { state: true }, cfg: { state: true }, ret: { state: true }, notice: { state: true }, connLost: { state: true }, retBusy: { state: true }, progress: { state: true }, error: { state: true },
   };
   static styles = css`
     :host{display:block;height:100%;overflow:auto;box-sizing:border-box;padding:16px;color:var(--primary-text-color);background:var(--primary-background-color)}
@@ -51,7 +51,24 @@ class DbStoragePanel extends LitElement {
 
   constructor() { super(); this.tab = "overview"; this.window = null; this.days = 0; this.filters = {}; this.search = ""; this.sort = "size"; this.selected = new Set(); this.shown = 100; this.usage = null; this.history = []; this.expand = []; this.hideAuto = true; }
 
-  _ws(type, extra = {}) { return this.hass.connection.sendMessagePromise({ type: `db_storage/${type}`, ...extra }); }
+  // Reads can be repeated, so a dropped connection (the browser to Home Assistant, which also happens while a big
+  // database keeps Home Assistant busy) is waited out and the read retried. Anything that changes data is sent once:
+  // after a drop the caller asks action_status what happened instead of risking it twice.
+  async _ws(type, extra = {}) {
+    const send = () => this.hass.connection.sendMessagePromise({ type: `db_storage/${type}`, ...extra });
+    if (!READ_ONLY.has(type)) return send();
+    for (let i = 0; ; i++) {
+      try {
+        const r = await send();
+        if (this.connLost) this.connLost = false;
+        return r;
+      } catch (e) {
+        if (!connectionLost(e) || i >= 6) throw e;
+        this.connLost = true;
+        await sleep(Math.min(1000 * 2 ** i, 10000));
+      }
+    }
+  }
   updated(ch) { if (ch.has("hass") && this.hass && !this._started) { this._started = true; this._loadAll(); } }
   connectedCallback() { super.connectedCallback(); this._tick = setInterval(() => (this.now = Date.now()), 30000); this._close = () => { this.menuOpen = false; }; window.addEventListener("click", this._close); }
   disconnectedCallback() { super.disconnectedCallback(); clearInterval(this._tick); window.removeEventListener("click", this._close); }
@@ -83,14 +100,16 @@ class DbStoragePanel extends LitElement {
     try { await this._ws("reclaim", { confirm: true }); } catch (e) { this.error = e.message || JSON.stringify(e); this.reclaim = null; return; }
     // The repack runs inside the recorder. Wait until the empty space is gone from the database
     // (the repack has committed), tolerating the recorder being too busy to answer for a while.
-    const target = Math.max(1048576, before.free_bytes * 0.05);
-    for (let i = 0; i < 300; i++) {
+    // Databases that can't report their empty space (PostgreSQL) are followed by their size instead.
+    const hasFree = before.free_bytes != null;
+    const target = Math.max(1048576, (before.free_bytes || 0) * 0.05);
+    for (let i = 0; i < (hasFree ? 300 : 90); i++) {
       await new Promise((r) => setTimeout(r, 4000));
       try {
         const now = await this._ws("db_size");
         this.reclaim = { ...this.reclaim, now };
         this.live = now;  // the Database size KPI and its free-space line follow the same reading
-        if ((now.free_bytes ?? 0) <= target) break;
+        if (hasFree ? (now.free_bytes ?? 0) <= target : now.file_bytes < before.file_bytes * 0.99) break;
       } catch (e) { /* busy */ }
     }
     // Fold the write-ahead log into the main file so the file on disk matches the database size.
@@ -103,32 +122,30 @@ class DbStoragePanel extends LitElement {
     const r = this.reclaim;
     if (!r) return "";
     const freed = r.before && r.now ? r.before.file_bytes - r.now.file_bytes : 0;
-    const nothing = r.before && (r.before.free_bytes ?? 0) < 1048576 && !r.before.expired_rows;
+    const nothing = r.before && r.before.free_bytes != null && r.before.free_bytes < 1048576 && !r.before.expired_rows;
     if (r.phase === "confirm") return html`<div class="modal" @click=${() => (this.reclaim = null)}><div class="dlg" @click=${(e) => e.stopPropagation()}>
       <h3>Reclaim free space</h3>
-      <div>${r.before ? html`The database file is <b>${fmtBytes(r.before.file_bytes)}</b> with <b>${fmtBytes(r.before.free_bytes)}</b> of empty space.${r.before.expired_rows ? html` The repack also deletes states older than the recorder's ${r.before.keep_days}-day limit: ${r.before.expired_rows.toLocaleString()} rows${r.before.expired_bytes ? `, about ${fmtBytes(r.before.expired_bytes)}` : ""}.` : ""}` : "Checking the file…"}
+      <div>${r.before ? html`The database is <b>${fmtBytes(r.before.file_bytes)}</b>${r.before.free_bytes != null ? html` with <b>${fmtBytes(r.before.free_bytes)}</b> of empty space` : ""}.${r.before.expired_rows ? html` The repack also deletes states older than the recorder's ${r.before.keep_days}-day limit: ${r.before.expired_rows.toLocaleString()} rows${r.before.expired_bytes ? `, about ${fmtBytes(r.before.expired_bytes)}` : ""}.` : ""}` : "Checking the file…"}
         ${nothing && !r.before?.expired_rows ? "Too little to be worth a repack." : ""}</div>
       <ul><li>It can take several minutes on a small device, and recorder writes queue up meanwhile (nothing is lost).</li>
         <li>It needs free disk space roughly equal to the database size while it runs.</li>
         <li>Only do this when little else is going on; Home Assistant keeps running.</li></ul>
       <div class="row"><button @click=${() => (this.reclaim = null)}>Cancel</button><button class="go" ?disabled=${!r.before || nothing} @click=${() => this._startReclaim()}>Reclaim</button></div></div></div>`;
     return html`<div class="rcard"><h3>${r.phase === "running" ? "Reclaiming free space…" : freed > 0 ? `Reclaimed ${fmtBytes(freed)}` : "Finished: nothing was left to reclaim"}</h3>
-      <div class="sub">${r.phase === "running" ? `Database size ${fmtBytes(r.before.file_bytes)} · empty space ${fmtBytes(r.now.free_bytes)} · ${Math.round((Date.now() - r.started) / 1000)} s. The size changes only when the repack finishes; this page keeps working.` : `Database size ${fmtBytes(r.before.file_bytes)} → ${fmtBytes(r.now.file_bytes)} · empty space ${fmtBytes(r.before.free_bytes)} → ${fmtBytes(r.now.free_bytes)}`}</div>
+      <div class="sub">${r.phase === "running" ? `Database size ${fmtBytes(r.before.file_bytes)}${r.now.free_bytes != null ? ` · empty space ${fmtBytes(r.now.free_bytes)}` : ""} · ${Math.round((Date.now() - r.started) / 1000)} s. The size changes only when the repack finishes; this page keeps working.` : `Database size ${fmtBytes(r.before.file_bytes)} → ${fmtBytes(r.now.file_bytes)}${r.before.free_bytes != null ? ` · empty space ${fmtBytes(r.before.free_bytes)} → ${fmtBytes(r.now.free_bytes)}` : ""}`}</div>
       ${r.phase === "done" ? html`<button style="margin-top:8px" class="rescan" @click=${() => (this.reclaim = null)}>Dismiss</button>` : ""}</div>`;
   }
 
   async _loadActions() { try { this.actionsList = await this._ws("actions", { limit: 200 }); } catch (e) { this.error = e.message; } this._loadRet(); }
   async _loadRet() { try { this.ret = await this._ws("retention_status"); } catch (e) { /* not essential */ } }
   // Runs the nightly retention job now.
+  // Runs as a background job that the page follows, because on a large database it takes minutes.
   async _runRetention() {
     this.menuOpen = false; this.retBusy = true;
     try {
-      const r = await this._ws("retention_run", { confirm: true });
-      this.notice = (r.rows ? `Retention ran: ${r.rows.toLocaleString()} old states deleted for ${r.entities} entit${r.entities === 1 ? "y" : "ies"}.` : "Retention ran: no states were older than their rule.") +
-        (r.stats_rows != null ? ` Long-term statistics: ${r.stats_rows.toLocaleString()} old rows deleted.` : "");
-      if (r.stats_rows) this.resync = true;
-      if (r.rows) this.resync = true;
-      await this._loadActions();
+      let started = true;
+      try { await this._ws("retention_run", { confirm: true, background: true }); } catch (e) { started = await this._startLost(e); }
+      if (started) await this._pollJob();
     } catch (e) { this.error = e.message || JSON.stringify(e); }
     this.retBusy = false;
   }
@@ -162,7 +179,7 @@ class DbStoragePanel extends LitElement {
     const kind = asked === "reduce_retention" && days === "default" ? "reset_retention" : asked;
     this.modal = null;
     const ret = kind === "reduce_retention" ? { keep_days: days, apply_now: applyNow } : kind === "reset_retention" ? { apply_now: false } : {};
-    try { await this._ws("apply_action", { kind, entity_ids: ids, confirm: true, states, ...ret }); } catch (e) { this.error = e.message || JSON.stringify(e); return; }
+    try { await this._ws("apply_action", { kind, entity_ids: ids, confirm: true, states, ...ret }); } catch (e) { if (!(await this._startLost(e))) return; }
     this.selected = new Set();
     this._pollJob();
   }
@@ -172,24 +189,55 @@ class DbStoragePanel extends LitElement {
   async _runUndo() {
     const { undo: a } = this.modal;
     this.modal = null;
-    try { await this._ws("undo_action", { action_id: a.id, confirm: true }); } catch (e) { this.error = e.message || JSON.stringify(e); return; }
+    try { await this._ws("undo_action", { action_id: a.id, confirm: true }); } catch (e) { if (!(await this._startLost(e))) return; }
     this._pollJob();
   }
+  // The command was sent but the connection dropped before the answer came back. It may or may not have started, so
+  // ask the server. Returns true when a job is running (the caller then follows it), false after reporting.
+  async _startLost(e) {
+    if (!connectionLost(e)) { this.error = e.message || JSON.stringify(e); return false; }
+    try {
+      const j = await this._ws("action_status");
+      if (j.running) { this.job = j; return true; }
+    } catch (err) { /* still unreachable: say so below */ }
+    this.error = "The connection to Home Assistant dropped while this was starting. Open History to see whether it ran.";
+    return false;
+  }
+  // Follows the running action. The work happens inside Home Assistant and carries on if this page loses contact, so
+  // a failed poll is retried for a good while instead of ending the card (which would leave the buttons locked).
   async _pollJob() {
     if (this._jobPolling) return;
     this._jobPolling = true;
+    let fails = 0;
     try {
       for (;;) {
-        this.job = await this._ws("action_status");
+        try { this.job = await this._ws("action_status"); fails = 0; } catch (e) {
+          if (!connectionLost(e) || ++fails > 30) throw e;
+          this.connLost = true;
+          await sleep(5000);
+          continue;
+        }
         if (!this.job.running) break;
-        await new Promise((r) => setTimeout(r, 700));
+        await sleep(this.job.elapsed_s > 30 ? 2000 : 700);
       }
       await this._loadActions();
-      if (this.job.error) this.error = "Action failed: " + this.job.error;
+      if (this.job.label === "Retention") this._retentionDone(this.job);
+      else if (this.job.error) this.error = "Action failed: " + this.job.error;
       this._loadEntities(false);
       this._loadLive();  // the file size and free space changed too
-    } catch (e) { this.error = e.message || JSON.stringify(e); }
+    } catch (e) {
+      this.error = connectionLost(e) ? "Lost contact with Home Assistant. The action keeps running there; reload this page to see how it ended." : (e.message || JSON.stringify(e));
+      if (this.job?.running) this.job = null;  // never leave the page locked on a card nothing updates
+    }
     this._jobPolling = false;
+  }
+  _retentionDone(job) {
+    if (job.error) { this.error = "Retention failed: " + job.error; this.job = null; return; }
+    const r = job.result || {};
+    this.notice = (r.rows ? `Retention ran: ${r.rows.toLocaleString()} old states deleted for ${r.entities} entit${r.entities === 1 ? "y" : "ies"}.` : "Retention ran: no states were older than their rule.") +
+      (r.stats_rows != null ? ` Long-term statistics: ${r.stats_rows.toLocaleString()} old rows deleted.` : "");
+    if (r.rows || r.stats_rows) this.resync = true;
+    this.job = null;
   }
   _jobUi() {
     const j = this.job;
@@ -241,7 +289,12 @@ class DbStoragePanel extends LitElement {
 
   _toggleMenu() { this.dispatchEvent(new Event("hass-toggle-menu", { bubbles: true, composed: true })); }
 
-  async _loadAll() { await this._loadCfg(); await Promise.all([this._loadEntities(false), this._loadHistory(), this._loadLive(), this._loadRet()]); }
+  async _loadAll() {
+    await this._loadCfg();
+    await Promise.all([this._loadEntities(false), this._loadHistory(), this._loadLive(), this._loadRet(), this._resume()]);
+  }
+  // Opening or reloading the page while something is still running (an action, an undo, retention) picks it up again.
+  async _resume() { try { const j = await this._ws("action_status"); if (j.running) { this.job = j; this._pollJob(); } } catch (e) { /* nothing to resume */ } }
   // Saved settings; Hide automations decides what the Overview and Entities count.
   async _loadCfg() { try { this.cfg = await this._ws("settings_get"); this.hideAuto = this.cfg.hide_automations; } catch (e) { /* defaults stay */ } }
   _cfgSaved(cfg) {
@@ -272,15 +325,25 @@ class DbStoragePanel extends LitElement {
     if (this._polling) return;
     this._polling = true;
     try {
+      let fails = 0;
       for (;;) {
-        const st = await this._ws("scan_status");
+        let st;
+        try { st = await this._ws("scan_status"); fails = 0; } catch (e) {
+          if (!connectionLost(e) || ++fails > 30) throw e;  // the scan carries on inside Home Assistant
+          this.connLost = true;
+          await sleep(5000);
+          continue;
+        }
         this.progress = st;
         if (!st.running) break;
-        await new Promise((r) => setTimeout(r, 700));
+        await sleep(st.elapsed_s > 30 ? 2000 : 700);
       }
       if (this.progress?.error) { this.error = "Scan failed: " + this.progress.error; }
       else { this.progress = null; this.error = null; this.resync = false; await this._loadEntities(false); await this._loadHistory(); await this._loadLive(); }
-    } catch (e) { this.error = e.message || JSON.stringify(e); this.progress = null; }
+    } catch (e) {
+      this.error = connectionLost(e) ? "Lost contact with Home Assistant. The scan keeps running there; reload this page to see the result." : (e.message || JSON.stringify(e));
+      this.progress = null;
+    }
     this._polling = false;
   }
   // The "Referenced in" panel shows one entity, or the combined places of everything ticked while it is open.
@@ -336,6 +399,7 @@ class DbStoragePanel extends LitElement {
               <div><button ?disabled=${!(this.ret?.rules || this.ret?.stats_limits) || this.retBusy || this.job?.running} @click=${() => this._runRetention()}><b>Run retention now</b><span>${!(this.ret?.rules || this.ret?.stats_limits) ? "No retention rules or statistics limits yet." : "Deletes states older than each rule now (and long-term statistics past their limit, if not yet done this month)."}</span></button></div>
               <button @click=${() => { this.menuOpen = false; this._openReclaim(); }}><b>Reclaim free space…</b><span>Repack the database so space freed by deletions goes back to the disk.</span></button></div>` : ""}</span></span>` : ""}</h2>
       <div class="tabs">${tabs.map(([k, v]) => html`<button class=${this.tab === k ? "on" : ""} @click=${() => { this.tab = k; if (k === "history") this._loadActions(); if (k === "settings") this._loadCfg(); }}>${v}</button>`)}</div>
+      ${this.connLost ? html`<div class="rcard"><div class="sub">Connection to Home Assistant lost. Reconnecting; anything running carries on there…</div></div>` : ""}
       ${this.error ? html`<div class="err">${this.error}</div>` : ""}
       ${this._reclaimUi()}
       ${this.notice ? html`<div class="rcard"><h3>Retention</h3><div class="sub">${this.notice}</div><div style="margin-top:8px"><button class="rescan" @click=${() => (this.notice = null)}>Dismiss</button></div></div>` : ""}

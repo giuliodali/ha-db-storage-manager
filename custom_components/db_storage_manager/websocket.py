@@ -242,11 +242,16 @@ def _friendly_name(hass: HomeAssistant, ent_reg: er.EntityRegistry, eid: str) ->
     return eid
 
 
-def _enrich(hass: HomeAssistant, entities: dict[str, dict[str, Any]], now: float) -> list[dict[str, Any]]:
+YIELD_EVERY = 200   # items handled between breaths: a long loop must not stall Home Assistant's event loop
+
+
+async def _enrich(hass: HomeAssistant, entities: dict[str, dict[str, Any]], now: float) -> list[dict[str, Any]]:
     ent_reg = er.async_get(hass)
     dev_reg = dr.async_get(hass)
     items: list[dict[str, Any]] = []
-    for eid, m in entities.items():
+    for n, (eid, m) in enumerate(entities.items()):
+        if n and n % YIELD_EVERY == 0:
+            await asyncio.sleep(0)
         external = ":" in eid or "." not in eid
         reg = None if external else ent_reg.async_get(eid)
         device = "No device"
@@ -389,7 +394,7 @@ async def _do_scan(hass: HomeAssistant, progress: dict[str, Any], full: bool = T
     # Config scan needs the entity list, so it starts after the database part has the ids.
     scan, est = await _read(hass, run)
     now = time.time()
-    items = _enrich(hass, est["entities"], now)
+    items = await _enrich(hass, est["entities"], now)
 
     _step(progress, "config", "running")
     t_usage = time.monotonic()
@@ -400,7 +405,9 @@ async def _do_scan(hass: HomeAssistant, progress: dict[str, Any], full: bool = T
     }
     unique_ids: dict[str, str] = {}
     slugs: dict[str, list[str]] = {}
-    for i in items:  # entities defined in YAML: no config entry behind them
+    for n, i in enumerate(items):  # entities defined in YAML: no config entry behind them
+        if n and n % YIELD_EVERY == 0:
+            await asyncio.sleep(0)
         eid = i["entity_id"]
         reg = ent_reg.async_get(eid)
         if i["status"] != "External" and (reg is None and hass.states.get(eid) is not None or reg is not None and not reg.config_entry_id):
@@ -410,7 +417,9 @@ async def _do_scan(hass: HomeAssistant, progress: dict[str, Any], full: bool = T
     matcher = Matcher({i["entity_id"] for i in items}, registry_ids, unique_ids, slugs, slugify)
     own = {e.entry_id for e in hass.config_entries.async_entries(DOMAIN)}
     usage = await collect_usage(hass, matcher, own)
-    for it in items:
+    for n, it in enumerate(items):
+        if n and n % YIELD_EVERY == 0:
+            await asyncio.sleep(0)
         it.update(usage.summary(it["entity_id"], it["domain"]))
         it.update(classify(it))
     usage_ms = round((time.monotonic() - t_usage) * 1000, 1)
@@ -515,7 +524,9 @@ async def ws_entities(hass, connection, msg) -> None:
             connection.send_result(msg["id"], {"no_data": True, "scanning": True})
             return
     ent_reg = er.async_get(hass)
-    for it in inv["items"]:
+    for n, it in enumerate(inv["items"]):
+        if n and n % YIELD_EVERY == 0:
+            await asyncio.sleep(0)
         eid = it["entity_id"]
         it["name"] = _friendly_name(hass, ent_reg, eid)  # names change, so never cached
         _live_flags(hass, ent_reg, it)  # what Home Assistant says right now, so no re-scan is needed
@@ -555,6 +566,7 @@ async def ws_entities(hass, connection, msg) -> None:
             "dynamic_sources": inv["usage"].dynamic_sources[:50],
             "caveats": CAVEATS,
             "total_bytes": inv["scan"].get("total_bytes"),
+            "dialect": inv["scan"].get("dialect"),
             "match_count": len(matches),
             "match_bytes": sum(i[size_key] for i in matches),
             "items": matches[: msg["limit"]],
@@ -755,15 +767,31 @@ async def ws_retention_status(hass, connection, msg) -> None:
     connection.send_result(msg["id"], {**retention.status(hass), "next_run": retention.next_run_ts(hass)})
 
 
-@websocket_api.websocket_command({vol.Required("type"): "db_storage/retention_run", vol.Required("confirm"): bool})
+@websocket_api.websocket_command({vol.Required("type"): "db_storage/retention_run", vol.Required("confirm"): bool,
+                                  vol.Optional("background", default=False): bool})
 @websocket_api.require_admin
 @websocket_api.async_response
 async def ws_retention_run(hass, connection, msg) -> None:
-    """Apply all rules now (what the nightly job does)."""
+    """Apply all rules now (what the nightly job does).
+
+    With ``background`` the work runs as a job the panel polls with action_status, because on a big
+    database it can take minutes and one request that long does not survive a dropped connection.
+    """
     if not msg["confirm"]:
         connection.send_error(msg["id"], "confirm_required", "Set confirm to true")
         return
-    connection.send_result(msg["id"], await retention.async_run(hass))
+    if not msg["background"]:
+        connection.send_result(msg["id"], await retention.async_run(hass))
+        return
+
+    async def work(job: dict[str, Any]) -> dict[str, Any]:
+        job["phase"] = "Deleting old states"
+        return await retention.async_run(hass)
+
+    if not _start_job(hass, "Retention", work):
+        connection.send_error(msg["id"], "busy", "Another action is still running")
+        return
+    connection.send_result(msg["id"], {"started": True})
 
 
 @websocket_api.websocket_command({vol.Required("type"): "db_storage/backup_usage"})
@@ -852,10 +880,15 @@ async def ws_db_size(hass, connection, msg) -> None:
         # What the repack's purge will also delete: states older than the recorder's keep-days limit.
         keep_days = get_instance(hass).keep_days
         cutoff = time.time() - keep_days * 86400
-        counts = await _read(hass, lambda s: s.execute(text(
-            "SELECT COUNT(*), SUM(CASE WHEN last_updated_ts < :cut THEN 1 ELSE 0 END) FROM states"), {"cut": cutoff}).one())
-        total, old = int(counts[0] or 0), int(counts[1] or 0)
+        # The old rows are an index range scan. The total comes from the last scan when there is one, because
+        # counting every state row of a very large table can take longer than a request should.
+        old = int(await _read(hass, lambda s: s.execute(text(
+            "SELECT COUNT(*) FROM states WHERE last_updated_ts < :cut"), {"cut": cutoff}).scalar()) or 0)
         inv = hass.data[DOMAIN].get("inventory")
+        total = next((t.get("rows") for t in (inv["scan"]["tables"] if inv else []) if t["table"] == "states"), None)
+        if total is None:
+            total = int(await _read(hass, lambda s: s.execute(text("SELECT COUNT(*) FROM states")).scalar()) or 0)
+        total = max(int(total), old)
         tb = {t["table"]: t["bytes"] or 0 for t in inv["scan"]["tables"]} if inv else {}
         per_row = ((tb.get("states", 0) + tb.get("state_attributes", 0)) / total) if total and tb else None
         extra = {"keep_days": keep_days, "expired_rows": old, "expired_bytes": round(old * per_row) if per_row else None}

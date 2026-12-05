@@ -28,6 +28,12 @@ async def _setup(hass):
     return entry
 
 
+def _dialect(hass) -> str:
+    """The database the recorder runs on (pytest --dburl chooses it; SQLite by default)."""
+    from homeassistant.components.recorder import get_instance
+    return get_instance(hass).engine.dialect.name
+
+
 async def _ws(client, type_, **kw):
     await client.send_json_auto_id({"type": f"db_storage/{type_}", **kw})
     return await client.receive_json()
@@ -48,7 +54,13 @@ async def test_scan(recorder_mock, enable_custom_integrations, hass, hass_ws_cli
     assert res["success"], res
     names = {t["table"] for t in res["result"]["tables"]}
     assert {"states", "statistics", "statistics_meta"} <= names
-    assert res["result"]["exact"] is True
+    dialect = _dialect(hass)
+    assert res["result"]["dialect"] == dialect and res["result"]["supported"] is True
+    assert res["result"]["exact"] is (dialect in ("sqlite", "postgresql"))   # MySQL/MariaDB report engine statistics
+    assert all(t["bytes"] > 0 for t in res["result"]["tables"] if t["table"] in ("states", "statistics"))
+    assert res["result"]["total_bytes"] >= res["result"]["tables"][0]["bytes"]
+    if dialect == "postgresql":
+        assert res["result"]["free_bytes"] is None            # PostgreSQL has no cheap exact figure
 
 
 async def test_delete_and_restore_statistics(recorder_mock, enable_custom_integrations, hass, hass_ws_client) -> None:
@@ -383,8 +395,14 @@ async def test_db_size_reports_logical_size_and_checkpoint(recorder_mock, enable
     client = await hass_ws_client(hass)
     res = (await _ws(client, "db_size"))["result"]
     assert res["file_bytes"] > 0 and "wal_bytes" in res and "main_bytes" in res
-    assert res["file_bytes"] >= res["free_bytes"]
+    if _dialect(hass) == "postgresql":
+        assert res["free_bytes"] is None
+    else:
+        assert res["file_bytes"] >= res["free_bytes"]
     cp = (await _ws(client, "db_size", checkpoint=True))["result"]
+    if _dialect(hass) != "sqlite":
+        assert cp["checkpoint"] is None and cp["wal_bytes"] == 0 and cp["main_bytes"] is None   # no write-ahead log file to fold
+        return
     assert cp["checkpoint"] is not None           # [busy, log frames, checkpointed frames]
     assert cp["wal_bytes"] == 0 or cp["checkpoint"][0] == 1
 
@@ -908,3 +926,97 @@ def test_energy_statistic_ids_are_read_from_every_stat_key() -> None:
         {"type": "solar", "stat_energy_from": "sensor.pv"}],
         "device_consumption": [{"stat_consumption": "sensor.washer"}]}
     assert stat_ids_in(prefs) == {"sensor.imp", "sensor.imp_cost", "sensor.exp", "sensor.pv", "sensor.washer"}
+
+
+# --- long operations: background jobs, and a client that drops or never polls ------------------------------
+
+async def test_retention_run_as_a_background_job(recorder_mock, enable_custom_integrations, hass, hass_ws_client) -> None:
+    await _retention_fixture(hass)
+    await retention.async_set_rule(hass, "sensor.old", 1)
+    client = await hass_ws_client(hass)
+    started = await _ws(client, "retention_run", confirm=True, background=True)
+    assert started["success"] and started["result"] == {"started": True}   # answers at once, not after the purge
+    job = await _wait_job(client)
+    assert job["error"] is None and job["label"] == "Retention" and job["result"]["rows"] == 5
+    assert await _count(hass) == 2
+    refused = await _ws(client, "retention_run", confirm=False, background=True)
+    assert not refused["success"]
+
+
+async def test_a_slow_action_keeps_running_while_nobody_polls_and_blocks_a_second(
+        recorder_mock, enable_custom_integrations, hass, hass_ws_client, monkeypatch) -> None:
+    import asyncio
+
+    from custom_components.db_storage_manager import actions
+
+    await _setup(hass)
+    release = asyncio.Event()
+
+    async def slow(hass_, kind, ids, states, job):
+        job["phase"], job["total"] = "Working", 10
+        await release.wait()
+        job["done"] = 10
+        return {"status": "done"}
+
+    monkeypatch.setattr(actions, "run_action", slow)
+    client = await hass_ws_client(hass)
+    first = await _ws(client, "apply_action", kind="disable", entity_ids=["sensor.nothing"], confirm=True)
+    assert first["success"]
+    # the page may be gone (a dropped connection): the job is independent of any client
+    await asyncio.sleep(0.2)
+    status = (await _ws(client, "action_status"))["result"]
+    assert status["running"] and status["phase"] == "Working" and status["elapsed_s"] >= 0
+    second = await _ws(client, "apply_action", kind="disable", entity_ids=["sensor.other"], confirm=True)
+    assert not second["success"] and second["error"]["code"] == "busy"
+    retention_busy = await _ws(client, "retention_run", confirm=True, background=True)
+    assert not retention_busy["success"] and retention_busy["error"]["code"] == "busy"
+    # a new page (or a reconnect) finds it by asking, and sees it through to the end
+    release.set()
+    done = await _wait_job(client)
+    assert done["error"] is None and done["result"] == {"status": "done"}
+
+
+async def test_a_failing_job_reports_its_error_and_frees_the_lock(
+        recorder_mock, enable_custom_integrations, hass, hass_ws_client, monkeypatch) -> None:
+    from custom_components.db_storage_manager import actions
+
+    await _setup(hass)
+
+    async def boom(*_a, **_k):
+        raise RuntimeError("disk full")
+
+    monkeypatch.setattr(actions, "run_action", boom)
+    client = await hass_ws_client(hass)
+    assert (await _ws(client, "apply_action", kind="disable", entity_ids=["sensor.nothing"], confirm=True))["success"]
+    job = await _wait_job(client)
+    assert "disk full" in job["error"] and not job["running"]
+    monkeypatch.undo()
+    again = await _ws(client, "apply_action", kind="disable", entity_ids=["sensor.nothing"], confirm=True)
+    assert again["success"]   # not stuck busy
+    await _wait_job(client)
+
+
+async def test_building_a_big_inventory_does_not_hold_up_the_event_loop(recorder_mock, enable_custom_integrations, hass) -> None:
+    """Enriching thousands of entities must hand control back to Home Assistant now and then (heartbeats, other clients)."""
+    import asyncio
+    import time
+
+    from custom_components.db_storage_manager import websocket
+
+    await _setup(hass)
+    meta = {"last_ts": time.time(), "states_rows": 1, "stats_rows": 0, "short_rows": 0, "states_w": 1.0, "attrs_w": 1.0,
+            "states_bytes": 1.0, "attrs_bytes": 1.0, "stats_bytes": 0.0, "total_bytes": 2.0}
+    entities = {f"sensor.big_{i}": dict(meta) for i in range(5000)}
+    turns = 0
+
+    async def ticker():
+        nonlocal turns
+        while True:
+            turns += 1
+            await asyncio.sleep(0)
+
+    task = hass.async_create_background_task(ticker(), "ticker")
+    items = await websocket._enrich(hass, entities, time.time())
+    task.cancel()
+    assert len(items) == 5000
+    assert turns >= 5000 // websocket.YIELD_EVERY - 1   # other work ran between chunks, not only before and after
