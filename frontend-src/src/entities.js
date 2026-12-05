@@ -134,7 +134,7 @@ export class DbEntities extends LitElement {
 
   render() {
     const d = this.data;
-    if (!d) return html`<div class="muted">Waiting for the first scan to finish.</div>`;
+    if (!d) return html`<div class="muted">No scan results yet. Press Re-Scan, or wait if a scan is running.</div>`;
     const rows = this._rows();
     const vis = rows.slice(0, this.shown);
     const win = !!d.window;

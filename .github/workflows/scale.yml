@@ -1,0 +1,67 @@
+name: Scale test
+
+# Runs the database SQL (sizes, estimates, histograms, backup and undo) against a big recorder, to see how slow it gets.
+# Actions > Scale test > Run workflow. Set the sizes to match a real installation: ask a tester for their
+# Settings > System > Repairs > database size, the row counts of `states` and `statistics`, and their MariaDB or
+# PostgreSQL version. Timings per step appear in the job summary.
+on:
+  workflow_dispatch:
+    inputs:
+      database:
+        description: Database
+        type: choice
+        options: [postgresql, mariadb, mysql]
+        default: mariadb
+      version:
+        description: Image tag (for example 10.11 or 11.4 for MariaDB, 16 for PostgreSQL, 8.4 for MySQL)
+        default: "10.11"
+      states:
+        description: Rows in the states table
+        default: "5000000"
+      statistics:
+        description: Rows in the statistics table
+        default: "1000000"
+      entities:
+        description: Number of entities
+        default: "3000"
+      max_seconds:
+        description: Fail a step that takes longer than this many seconds
+        default: "600"
+
+jobs:
+  scale:
+    name: ${{ inputs.database }} ${{ inputs.version }}, ${{ inputs.states }} states
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+    env:
+      DBS_SCALE_STATES: ${{ inputs.states }}
+      DBS_SCALE_STATS: ${{ inputs.statistics }}
+      DBS_SCALE_ENTITIES: ${{ inputs.entities }}
+      DBS_SCALE_MAX_S: ${{ inputs.max_seconds }}
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.13"
+      - run: sudo apt-get update && sudo apt-get install -y libmariadb-dev pkg-config
+      - run: pip install pytest sqlalchemy psycopg2-binary mysqlclient
+      - name: Start the database
+        run: |
+          case "${{ inputs.database }}" in
+            postgresql)
+              docker run -d --name db -e POSTGRES_PASSWORD=pw -e POSTGRES_DB=dbs_sql -p 5432:5432 postgres:${{ inputs.version }}
+              echo "DBS_TEST_POSTGRES_URL=postgresql://postgres:pw@127.0.0.1:5432/dbs_sql" >> "$GITHUB_ENV" ;;
+            mariadb)
+              docker run -d --name db -e MARIADB_ROOT_PASSWORD=pw -e MARIADB_DATABASE=dbs_sql -p 3306:3306 mariadb:${{ inputs.version }}
+              echo "DBS_TEST_MARIADB_URL=mysql://root:pw@127.0.0.1:3306/dbs_sql?charset=utf8mb4" >> "$GITHUB_ENV" ;;
+            mysql)
+              docker run -d --name db -e MYSQL_ROOT_PASSWORD=pw -e MYSQL_DATABASE=dbs_sql -p 3306:3306 mysql:${{ inputs.version }}
+              echo "DBS_TEST_MYSQL_URL=mysql://root:pw@127.0.0.1:3306/dbs_sql?charset=utf8mb4" >> "$GITHUB_ENV" ;;
+          esac
+          echo "DBS_TEST_REQUIRE=${{ inputs.database }}" >> "$GITHUB_ENV"
+          for i in $(seq 1 60); do
+            if docker exec db sh -c 'command -v pg_isready >/dev/null && pg_isready -U postgres || mariadb-admin ping -uroot -ppw --silent || mysqladmin ping -uroot -ppw --silent' >/dev/null 2>&1; then break; fi
+            sleep 3
+          done
+      - name: Scale test
+        run: pytest -q -s tests/test_scale.py -k ${{ inputs.database }}

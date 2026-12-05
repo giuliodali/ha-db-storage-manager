@@ -63,6 +63,12 @@ jobs:
       - run: pip install pytest-homeassistant-custom-component home-assistant-frontend psycopg2-binary sqlalchemy-utils
       - name: SQL tests
         run: pytest -q tests/test_multidb.py -k postgresql
+      - name: Scale test (300,000 state rows)
+        env:
+          DBS_SCALE_STATES: "300000"
+          DBS_SCALE_STATS: "100000"
+          DBS_SCALE_ENTITIES: "1500"
+        run: pytest -q -s tests/test_scale.py -k postgresql
       - name: Integration tests on a PostgreSQL recorder
         run: pytest -q --dburl="$RECORDER_DB_URL"
 
@@ -97,6 +103,12 @@ jobs:
       - run: pip install pytest-homeassistant-custom-component home-assistant-frontend mysqlclient sqlalchemy-utils
       - name: SQL tests
         run: pytest -q tests/test_multidb.py -k mariadb
+      - name: Scale test (300,000 state rows)
+        env:
+          DBS_SCALE_STATES: "300000"
+          DBS_SCALE_STATS: "100000"
+          DBS_SCALE_ENTITIES: "1500"
+        run: pytest -q -s tests/test_scale.py -k mariadb
       - name: Integration tests on a MariaDB recorder
         run: pytest -q --dburl="$RECORDER_DB_URL"
 
@@ -131,5 +143,11 @@ jobs:
       - run: pip install pytest-homeassistant-custom-component home-assistant-frontend mysqlclient sqlalchemy-utils
       - name: SQL tests
         run: pytest -q tests/test_multidb.py -k mysql
+      - name: Scale test (300,000 state rows)
+        env:
+          DBS_SCALE_STATES: "300000"
+          DBS_SCALE_STATS: "100000"
+          DBS_SCALE_ENTITIES: "1500"
+        run: pytest -q -s tests/test_scale.py -k mysql
       - name: Integration tests on a MySQL recorder
         run: pytest -q --dburl="$RECORDER_DB_URL"

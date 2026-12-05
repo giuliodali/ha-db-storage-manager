@@ -37,3 +37,10 @@ export const prefs = {
   get(k, d) { try { const v = JSON.parse(localStorage.getItem("db_storage.prefs") || "{}")[k]; return v === undefined ? d : v; } catch (e) { return d; } },
   set(k, v) { try { const o = JSON.parse(localStorage.getItem("db_storage.prefs") || "{}"); o[k] = v; localStorage.setItem("db_storage.prefs", JSON.stringify(o)); } catch (e) { /* storage unavailable */ } },
 };
+export const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+// The websocket to Home Assistant dropped while a request was waiting (error code 3, "Connection lost").
+export const connectionLost = (e) => e?.code === 3 || e?.code === "connection_lost" || /connection lost/i.test(e?.message || "");
+// Requests that only read, so they can be repeated after a dropped connection.
+export const READ_ONLY = new Set(["ping", "scan", "scan_status", "action_status", "db_size", "size_history", "entities", "actions", "settings_get",
+  "settings_predict", "retention_status", "backup_usage", "usage", "entity_rows", "preview_action", "stats_info", "list_snapshots"]);
+
