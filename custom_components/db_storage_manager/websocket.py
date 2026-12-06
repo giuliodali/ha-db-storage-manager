@@ -699,9 +699,10 @@ def _start_job(hass: HomeAssistant, label: str, work: Callable[[dict[str, Any]],
         except Exception as err:  # noqa: BLE001
             job["error"] = f"{type(err).__name__}: {err}"
         finally:
-            job["running"] = False
-            job["phase"] = "Finished"
+            job["phase"] = "Finishing"
             await _extra_sample(hass)  # shows the backup space the action just used
+            job["running"] = False  # last, so "finished" means the job has let go of the database
+            job["phase"] = "Finished"
 
     hass.async_create_background_task(runner(), "db_storage_action")
     return True
