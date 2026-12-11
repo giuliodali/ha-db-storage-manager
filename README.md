@@ -12,6 +12,7 @@
 <p align="center">
   <a href="https://github.com/hacs/integration"><img alt="HACS Custom" src="https://img.shields.io/badge/HACS-Custom-41BDF5.svg"></a>
   <a href="https://github.com/giuliodali/ha-db-storage-manager/releases"><img alt="Release" src="https://img.shields.io/github/v/release/giuliodali/ha-db-storage-manager"></a>
+  <a href="https://github.com/giuliodali/ha-db-storage-manager/releases"><img alt="Total downloads" src="https://img.shields.io/github/downloads/giuliodali/ha-db-storage-manager/total"></a>
   <a href="https://github.com/giuliodali/ha-db-storage-manager/actions/workflows/validate.yml"><img alt="Validate" src="https://github.com/giuliodali/ha-db-storage-manager/actions/workflows/validate.yml/badge.svg"></a>
   <a href="LICENSE"><img alt="License: MIT" src="https://img.shields.io/badge/license-MIT-blue.svg"></a>
 </p>
