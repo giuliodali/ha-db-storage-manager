@@ -80,7 +80,8 @@ class RetentionSensor(SensorEntity):
         st = self._hass.data[DOMAIN]["retention"]
         if self._kind == "rules":
             self._attr_native_value = len(st["rules"])
-            self._attr_extra_state_attributes = {"rules": dict(st["rules"])}
+            # The rule map itself is not an attribute: with many rules it passes the recorder's 16 KiB limit.
+            self._attr_extra_state_attributes = {}
         else:
             last = st["last_run"]
             self._attr_native_value = datetime.fromtimestamp(last["ts"], timezone.utc) if last else None
